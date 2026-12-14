@@ -164,6 +164,7 @@ bool Window::createWebView(QWidget *parent, const WindowConfig &config) {
 		.dialogHandler = dialogHandler(),
 		.asyncDialogHandler = asyncDialogHandler(),
 		.dataRequestHandler = dataRequestHandler(),
+		.permissionRequestHandler = permissionRequestHandler(),
 		.dataProtocolOverride = config.dataProtocolOverride.toStdString(),
 		.dataRequestRedirectHost = config.dataRequestRedirectHost.toStdString(),
 		.userDataPath = userDataPath.toStdString(),
@@ -418,6 +419,10 @@ void Window::setDataRequestHandler(Fn<DataResult(DataRequest)> handler) {
 	_dataRequestHandler = std::move(handler);
 }
 
+void Window::setPermissionRequestHandler(PermissionRequestHandler handler) {
+	_permissionRequestHandler = std::move(handler);
+}
+
 Fn<bool(std::string,bool)> Window::navigationStartHandler() const {
 	return [=](std::string message, bool newWindow) {
 		const auto lower = QString::fromStdString(message).toLower();
@@ -493,6 +498,20 @@ Fn<DataResult(DataRequest)> Window::dataRequestHandler() const {
 		return _dataRequestHandler
 			? _dataRequestHandler(std::move(request))
 			: DataResult::Failed;
+	};
+}
+
+PermissionRequestHandler Window::permissionRequestHandler() const {
+	return [=](
+			PermissionRequest request,
+			std::function<void(bool allowed)> done) {
+		if (!_permissionRequestHandler) {
+			done(false);
+			return;
+		}
+		base::Integration::Instance().enterFromEventLoop([&] {
+			_permissionRequestHandler(std::move(request), std::move(done));
+		});
 	};
 }
 

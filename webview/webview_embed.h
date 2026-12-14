@@ -86,6 +86,7 @@ public:
 	void setDialogHandler(Fn<DialogResult(DialogArgs)> handler);
 	void setAsyncDialogHandler(AsyncDialogHandler handler);
 	void setDataRequestHandler(Fn<DataResult(DataRequest)> handler);
+	void setPermissionRequestHandler(PermissionRequestHandler handler);
 	void init(const QByteArray &js);
 	void eval(const QByteArray &js);
 
@@ -113,6 +114,7 @@ private:
 	[[nodiscard]] Fn<DialogResult(DialogArgs)> dialogHandler() const;
 	[[nodiscard]] AsyncDialogHandler asyncDialogHandler() const;
 	[[nodiscard]] Fn<DataResult(DataRequest)> dataRequestHandler() const;
+	[[nodiscard]] PermissionRequestHandler permissionRequestHandler() const;
 
 	std::unique_ptr<QTemporaryDir> _temporaryStorage;
 	std::unique_ptr<Interface> _webview;
@@ -123,6 +125,7 @@ private:
 	Fn<DialogResult(DialogArgs)> _dialogHandler;
 	AsyncDialogHandler _asyncDialogHandler;
 	Fn<DataResult(DataRequest)> _dataRequestHandler;
+	PermissionRequestHandler _permissionRequestHandler;
 	Fn<void()> _interactionHandler;
 	rpl::lifetime _lifetime;
 

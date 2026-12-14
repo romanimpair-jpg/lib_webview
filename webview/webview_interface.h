@@ -134,6 +134,20 @@ struct DialogResult {
 using AsyncDialogHandler = std::function<
 	bool(DialogArgs, std::function<void(DialogResult)>)>;
 
+enum class PermissionKind {
+	Geolocation,
+};
+
+struct PermissionRequest {
+	PermissionKind kind = PermissionKind::Geolocation;
+	std::string origin;
+};
+
+// Answers a page's permission request asynchronously. The answer applies to
+// this request only: it is never stored, so the page has to ask again.
+using PermissionRequestHandler = std::function<
+	void(PermissionRequest, std::function<void(bool allowed)>)>;
+
 struct DataResponse {
 	std::unique_ptr<DataStream> stream;
 	std::int64_t streamOffset = 0;
@@ -168,6 +182,7 @@ struct Config {
 	std::function<DialogResult(DialogArgs)> dialogHandler;
 	AsyncDialogHandler asyncDialogHandler;
 	std::function<DataResult(DataRequest)> dataRequestHandler;
+	PermissionRequestHandler permissionRequestHandler;
 	std::string dataProtocolOverride;
 	std::string dataRequestRedirectHost;
 	std::string userDataPath;

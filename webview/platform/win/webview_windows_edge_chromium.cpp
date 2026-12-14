@@ -252,6 +252,7 @@ public:
 
 private:
 	void updateHistoryStates();
+	HRESULT askGeolocation(ICoreWebView2PermissionRequestedEventArgs *args);
 
 	HWND _window = nullptr;
 	winrt::com_ptr<ICoreWebView2Environment> _environment;
@@ -262,6 +263,7 @@ private:
 	std::function<void(bool)> _navigationDoneHandler;
 	std::function<DialogResult(DialogArgs)> _dialogHandler;
 	std::function<DataResult(DataRequest)> _dataRequestHandler;
+	PermissionRequestHandler _permissionRequestHandler;
 	std::function<void()> _readyHandler;
 	base::flat_map<
 		winrt::com_ptr<ICoreWebView2WebResourceRequestedEventArgs>,
@@ -288,6 +290,7 @@ Handler::Handler(
 , _navigationDoneHandler(std::move(config.navigationDoneHandler))
 , _dialogHandler(std::move(config.dialogHandler))
 , _dataRequestHandler(std::move(config.dataRequestHandler))
+, _permissionRequestHandler(std::move(config.permissionRequestHandler))
 , _readyHandler(std::move(readyHandler))
 , _opaqueBg(config.opaqueBg)
 , _restrictedOrigin(std::move(config.restrictedOrigin))
@@ -502,8 +505,47 @@ HRESULT STDMETHODCALLTYPE Handler::Invoke(
 			// the user copied. The embedder is expected to expose its own
 			// method for that, gated on a real user interaction.
 			args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+		} else if (kind == COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION) {
+			return askGeolocation(args);
 		}
 	}
+	return S_OK;
+}
+
+// The embedder answers every geolocation request itself, and the answer is
+// never saved in the profile, so the next request asks again. Without an
+// embedder handler the request is denied rather than left to WebView2's own
+// prompt, which would remember an "Allow".
+HRESULT Handler::askGeolocation(
+		ICoreWebView2PermissionRequestedEventArgs *args) {
+	auto held = winrt::com_ptr<ICoreWebView2PermissionRequestedEventArgs>();
+	held.copy_from(args);
+	if (const auto saving
+		= held.try_as<ICoreWebView2PermissionRequestedEventArgs3>()) {
+		saving->put_SavesInProfile(FALSE);
+	}
+	if (!_permissionRequestHandler) {
+		return held->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+	}
+	auto deferral = winrt::com_ptr<ICoreWebView2Deferral>();
+	if (held->GetDeferral(deferral.put()) != S_OK || !deferral) {
+		return held->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+	}
+	auto uri = base::CoTaskMemString();
+	held->get_Uri(uri.put());
+	const auto weak = base::make_weak(this);
+	_permissionRequestHandler(PermissionRequest{
+		.kind = PermissionKind::Geolocation,
+		.origin = uri ? FromWide(uri) : std::string(),
+	}, [=](bool allowed) {
+		if (!weak || _destroying) {
+			return;
+		}
+		held->put_State(allowed
+			? COREWEBVIEW2_PERMISSION_STATE_ALLOW
+			: COREWEBVIEW2_PERMISSION_STATE_DENY);
+		deferral->Complete();
+	});
 	return S_OK;
 }
 
