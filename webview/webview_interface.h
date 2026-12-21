@@ -136,6 +136,8 @@ using AsyncDialogHandler = std::function<
 
 enum class PermissionKind {
 	Geolocation,
+	Camera,
+	Microphone,
 };
 
 struct PermissionRequest {

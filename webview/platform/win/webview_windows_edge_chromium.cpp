@@ -15,6 +15,7 @@
 #include "base/flat_map.h"
 #include "base/invoke_queued.h"
 #include "base/options.h"
+#include "base/timer.h"
 #include "base/variant.h"
 #include "base/unique_qptr.h"
 #include "base/weak_ptr.h"
@@ -41,6 +42,8 @@
 
 namespace Webview::EdgeChromium {
 namespace {
+
+constexpr auto kSavedPermissionsTimeout = crl::time(1000);
 
 constexpr auto kDataUrlPrefix
 	= std::string_view("http://desktop-app-resource/");
@@ -252,7 +255,17 @@ public:
 
 private:
 	void updateHistoryStates();
-	HRESULT askGeolocation(ICoreWebView2PermissionRequestedEventArgs *args);
+	void fireReady();
+	[[nodiscard]] bool resetSavedPermissions();
+	void savedPermissionsListed(
+		const winrt::com_ptr<ICoreWebView2Profile4> &profile,
+		HRESULT result,
+		ICoreWebView2PermissionSettingCollectionView *list);
+	void savedPermissionReset();
+	void denyPermission(ICoreWebView2PermissionRequestedEventArgs *args);
+	HRESULT askPermission(
+		ICoreWebView2PermissionRequestedEventArgs *args,
+		PermissionKind kind);
 
 	HWND _window = nullptr;
 	winrt::com_ptr<ICoreWebView2Environment> _environment;
@@ -277,6 +290,9 @@ private:
 	bool _debug = false;
 	bool _destroying = false;
 
+	base::Timer _savedPermissionsTimer;
+	int _savedPermissionsPending = 0;
+
 };
 
 Handler::Handler(
@@ -294,7 +310,8 @@ Handler::Handler(
 , _readyHandler(std::move(readyHandler))
 , _opaqueBg(config.opaqueBg)
 , _restrictedOrigin(std::move(config.restrictedOrigin))
-, _debug(config.debug) {
+, _debug(config.debug)
+, _savedPermissionsTimer([=] { fireReady(); }) {
 	saveThis(this);
 	setOpaqueBg(_opaqueBg);
 }
@@ -352,10 +369,11 @@ HRESULT STDMETHODCALLTYPE Handler::Invoke(
 		return S_OK;
 	}
 	_controller.copy_from(controller);
+	auto waiting = false;
 	const auto guard = gsl::finally([&] {
-		const auto onstack = _readyHandler;
-		_readyHandler = nullptr;
-		onstack();
+		if (!waiting) {
+			fireReady();
+		}
 	});
 	if (!_controller) {
 		_window = nullptr;
@@ -368,7 +386,11 @@ HRESULT STDMETHODCALLTYPE Handler::Invoke(
 	}
 	auto token = ::EventRegistrationToken();
 	_webview->add_WebMessageReceived(this, &token);
-	_webview->add_PermissionRequested(this, &token);
+	if (_webview->add_PermissionRequested(this, &token) != S_OK) {
+		_controller->Close();
+		_window = nullptr;
+		return E_FAIL;
+	}
 	_webview->add_NavigationStarting(this, &token);
 	_webview->add_NavigationCompleted(this, &token);
 	_webview->add_ContentLoading(this, &token);
@@ -449,7 +471,100 @@ HRESULT STDMETHODCALLTYPE Handler::Invoke(
 
 	setOpaqueBg(_opaqueBg);
 
+	// Answers to WebView2's own prompts stay saved in the profile.
+	waiting = _restrictedOrigin.empty() && resetSavedPermissions();
 	return S_OK;
+}
+
+void Handler::fireReady() {
+	_savedPermissionsTimer.cancel();
+	if (_destroying) {
+		return;
+	} else if (const auto onstack = base::take(_readyHandler)) {
+		onstack();
+	}
+}
+
+bool Handler::resetSavedPermissions() {
+	const auto modern = _webview.try_as<ICoreWebView2_13>();
+	auto profile = winrt::com_ptr<ICoreWebView2Profile>();
+	if (!modern || modern->get_Profile(profile.put()) != S_OK || !profile) {
+		return false;
+	}
+	const auto saved = profile.try_as<ICoreWebView2Profile4>();
+	if (!saved) {
+		return false;
+	}
+	const auto weak = base::make_weak(this);
+	_savedPermissionsTimer.callOnce(kSavedPermissionsTimeout);
+	const auto started = saved->GetNonDefaultPermissionSettings(
+		Microsoft::WRL::Callback<
+			ICoreWebView2GetNonDefaultPermissionSettingsCompletedHandler>(
+			[weak, saved](
+					HRESULT result,
+					ICoreWebView2PermissionSettingCollectionView *list
+					) -> HRESULT {
+				if (const auto that = weak.get()) {
+					that->savedPermissionsListed(saved, result, list);
+				}
+				return S_OK;
+			}).Get());
+	if (started != S_OK) {
+		_savedPermissionsTimer.cancel();
+		return false;
+	}
+	return true;
+}
+
+void Handler::savedPermissionsListed(
+		const winrt::com_ptr<ICoreWebView2Profile4> &profile,
+		HRESULT result,
+		ICoreWebView2PermissionSettingCollectionView *list) {
+	if (_destroying) {
+		return;
+	}
+	// Held until every entry is asked for: a completion may come at once.
+	++_savedPermissionsPending;
+	auto count = UINT32();
+	if (result == S_OK && list && list->get_Count(&count) == S_OK) {
+		const auto weak = base::make_weak(this);
+		for (auto i = UINT32(); i != count; ++i) {
+			auto setting = winrt::com_ptr<ICoreWebView2PermissionSetting>();
+			auto kind = COREWEBVIEW2_PERMISSION_KIND{};
+			auto origin = base::CoTaskMemString();
+			if (list->GetValueAtIndex(i, setting.put()) != S_OK
+				|| !setting
+				|| setting->get_PermissionKind(&kind) != S_OK
+				|| kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY
+				|| setting->get_PermissionOrigin(origin.put()) != S_OK
+				|| !origin) {
+				continue;
+			}
+			++_savedPermissionsPending;
+			const auto started = profile->SetPermissionState(
+				kind,
+				origin.data(),
+				COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+				Microsoft::WRL::Callback<
+					ICoreWebView2SetPermissionStateCompletedHandler>(
+					[weak](HRESULT) -> HRESULT {
+						if (const auto that = weak.get()) {
+							that->savedPermissionReset();
+						}
+						return S_OK;
+					}).Get());
+			if (started != S_OK) {
+				--_savedPermissionsPending;
+			}
+		}
+	}
+	savedPermissionReset();
+}
+
+void Handler::savedPermissionReset() {
+	if (_savedPermissionsPending > 0 && !--_savedPermissionsPending) {
+		fireReady();
+	}
 }
 
 HRESULT STDMETHODCALLTYPE Handler::Invoke(
@@ -495,27 +610,49 @@ HRESULT STDMETHODCALLTYPE Handler::Invoke(
 	const auto result = args->get_PermissionKind(&kind);
 	if (result == S_OK) {
 		if (!_restrictedOrigin.empty()) {
-			args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+			denyPermission(args);
 		} else if (kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ) {
 			// Never let the page read the clipboard on its own, not even
 			// after asking the user: navigator.clipboard.read/readText()
 			// would give any embedded content silent access to whatever
 			// the user copied. The embedder is expected to expose its own
 			// method for that, gated on a real user interaction.
-			args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+			denyPermission(args);
 		} else if (kind == COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION) {
-			return askGeolocation(args);
+			return askPermission(args, PermissionKind::Geolocation);
+		} else if (kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA) {
+			return askPermission(args, PermissionKind::Camera);
+		} else if (kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE) {
+			return askPermission(args, PermissionKind::Microphone);
+		} else if (kind != COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY) {
+			// The default state has WebView2 ask and remember itself.
+			denyPermission(args);
 		}
+	} else {
+		denyPermission(args);
 	}
 	return S_OK;
 }
 
-// The embedder answers every geolocation request itself, and the answer is
-// never saved in the profile, so the next request asks again. Without an
-// embedder handler the request is denied rather than left to WebView2's own
-// prompt, which would remember an "Allow".
-HRESULT Handler::askGeolocation(
+void Handler::denyPermission(
 		ICoreWebView2PermissionRequestedEventArgs *args) {
+	auto owned = winrt::com_ptr<ICoreWebView2PermissionRequestedEventArgs>();
+	owned.copy_from(args);
+	const auto transient
+		= owned.try_as<ICoreWebView2PermissionRequestedEventArgs3>();
+	if (transient) {
+		transient->put_SavesInProfile(FALSE);
+	}
+	args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+}
+
+// The embedder answers every geolocation, camera and microphone request
+// itself, and the answer is never saved in the profile, so the next request
+// asks again. Without an embedder handler the request is denied rather than
+// left to WebView2's own prompt, which would remember an "Allow".
+HRESULT Handler::askPermission(
+		ICoreWebView2PermissionRequestedEventArgs *args,
+		PermissionKind kind) {
 	auto held = winrt::com_ptr<ICoreWebView2PermissionRequestedEventArgs>();
 	held.copy_from(args);
 	if (const auto saving
@@ -533,7 +670,7 @@ HRESULT Handler::askGeolocation(
 	held->get_Uri(uri.put());
 	const auto weak = base::make_weak(this);
 	_permissionRequestHandler(PermissionRequest{
-		.kind = PermissionKind::Geolocation,
+		.kind = kind,
 		.origin = uri ? FromWide(uri) : std::string(),
 	}, [=](bool allowed) {
 		if (!weak || _destroying) {
