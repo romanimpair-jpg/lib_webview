@@ -185,6 +185,7 @@ bool Window::createWebView(QWidget *parent, const WindowConfig &config) {
 		.restrictedOrigin = config.restrictedOrigin.toStdString(),
 		.restrictedContentSecurityPolicy
 			= restrictedContent.policy.toStdString(),
+		.userAgent = config.userAgent.toStdString(),
 	});
 	if (_webview && restricted) {
 		_webview->initAllFrames(restrictedContent.script.toStdString());

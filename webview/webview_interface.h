@@ -199,6 +199,10 @@ struct Config {
 	std::string shellMessageToken;
 	std::string restrictedOrigin;
 	std::string restrictedContentSecurityPolicy;
+
+	// Replaces the engine's own User-Agent for everything this view loads,
+	// where the backend can (WebView2); empty keeps the engine's.
+	std::string userAgent;
 };
 
 struct Available {

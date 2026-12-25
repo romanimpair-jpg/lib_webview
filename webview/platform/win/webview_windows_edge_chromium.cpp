@@ -325,6 +325,7 @@ private:
 
 	QColor _opaqueBg;
 	std::string _restrictedOrigin;
+	std::string _userAgent;
 	bool _debug = false;
 	bool _destroying = false;
 
@@ -350,6 +351,7 @@ Handler::Handler(
 , _readyHandler(std::move(readyHandler))
 , _opaqueBg(config.opaqueBg)
 , _restrictedOrigin(std::move(config.restrictedOrigin))
+, _userAgent(std::move(config.userAgent))
 , _debug(config.debug)
 , _savedPermissionsTimer([=] { fireReady(); }) {
 	saveThis(this);
@@ -497,6 +499,12 @@ HRESULT STDMETHODCALLTYPE Handler::Invoke(
 	settings->put_AreDevToolsEnabled(_debug && _restrictedOrigin.empty());
 	settings->put_AreDefaultScriptDialogsEnabled(FALSE);
 	settings->put_IsStatusBarEnabled(FALSE);
+	if (!_userAgent.empty()) {
+		// A runtime too old for it keeps the engine's own User-Agent.
+		if (const auto agent = settings.try_as<ICoreWebView2Settings2>()) {
+			agent->put_UserAgent(ToWide(_userAgent).c_str());
+		}
+	}
 	if (!_restrictedOrigin.empty()) {
 		const auto reputation = settings.try_as<ICoreWebView2Settings8>();
 		if (!reputation) {

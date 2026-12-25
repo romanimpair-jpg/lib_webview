@@ -51,6 +51,7 @@ struct WindowConfig {
 	QSize initialSize;
 	QString shellMessageToken;
 	QString restrictedOrigin;
+	QString userAgent; // See Webview::Config::userAgent.
 };
 
 class Window final {
